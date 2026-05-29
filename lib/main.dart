@@ -12,6 +12,40 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter_map/flutter_map.dart'; // Import bản đồ
 import 'package:latlong2/latlong.dart';       // Import tọa độ
 import 'admin_screen.dart';
+
+// --- LỚP HỖ TRỢ THEO DÕI VẬT THỂ (TRACKING) GIỮA CÁC FRAME ---
+class TrackedObject {
+  final String id;
+  final String tag;
+  Rect lastBox; // Tọa độ tuyệt đối trong camera coordinate
+  DateTime lastSeen;
+  DateTime firstSeen;
+  bool isLogged; // Tránh gửi trùng lặp lên Firebase
+  bool isSpoken; // Tránh phát âm thanh cảnh báo trùng lặp liên tục
+  DateTime? lastSpokenTime; // Lưu thời gian cảnh báo cuối
+  String lastPosition; // Tránh phát âm thanh khi vị trí không đổi (trái/phải/giữa)
+
+  TrackedObject({
+    required this.id,
+    required this.tag,
+    required this.lastBox,
+    required this.lastSeen,
+    required this.firstSeen,
+    this.isLogged = false,
+    this.isSpoken = false,
+    this.lastSpokenTime,
+    this.lastPosition = "",
+  });
+}
+
+// Hàm tính Intersection over Union (IoU) giữa 2 Rect để so sánh độ tương đồng hộp nhận diện
+double calculateIoU(Rect r1, Rect r2) {
+  final intersection = r1.intersect(r2);
+  if (intersection.width <= 0 || intersection.height <= 0) return 0.0;
+  final intersectionArea = intersection.width * intersection.height;
+  final unionArea = (r1.width * r1.height) + (r2.width * r2.height) - intersectionArea;
+  return intersectionArea / unionArea;
+}
 late List<CameraDescription> _cameras;
 
 Future<void> main() async {
@@ -499,6 +533,11 @@ class _YoloScreenState extends State<YoloScreen> {
   bool isSpeaking = false;
   DateTime lastDangerAlert = DateTime.now();
 
+  // Khai báo quản lý tracking vật thể và vị trí GPS
+  final Map<String, TrackedObject> _trackedObjects = {};
+  int _nextTrackId = 0;
+  Position? _currentPosition;
+
   final Map<String, String> dictionary = {
     'person': 'Người', 'bicycle': 'Xe đạp', 'car': 'Ô tô', 'motorcycle': 'Xe máy',
     'bus': 'Xe buýt', 'truck': 'Xe tải', 'bench': 'Ghế dài', 'cat': 'Con mèo',
@@ -587,107 +626,195 @@ class _YoloScreenState extends State<YoloScreen> {
     
     if (mounted) {
       screenSize = MediaQuery.of(context).size;
-      // --- PHẦN MỚI: GỬI DỮ LIỆU LÊN FIREBASE ---
-      final user = FirebaseAuth.instance.currentUser;
-      if (user != null && result.isNotEmpty) {
-        // Lấy vị trí hiện tại của thiết bị
-        Position position = await Geolocator.getCurrentPosition();
+      double imageWidth = cameraImage.height.toDouble();
+      double imageHeight = cameraImage.width.toDouble();
 
-        for (var detection in result) {
-          // Chỉ gửi lên nếu độ tự tin > 0.6 (Tránh rác dữ liệu)
-          if ((detection['box'][4] ?? 0.0) > 0.6) {
+      final user = FirebaseAuth.instance.currentUser;
+
+      // Áp dụng thuật toán Tracking
+      for (var detection in result) {
+        double confidence = (detection['box'][4] ?? 0.0);
+        // Chỉ xử lý các vật thể có độ tự tin hợp lệ
+        if (confidence < 0.4) continue;
+
+        dynamic box = detection["box"];
+        double x1 = box[0]; double y1 = box[1];
+        double x2 = box[2]; double y2 = box[3];
+        String tag = detection['tag'];
+
+        // Chuyển đổi tọa độ hộp sang tuyệt đối (pixels)
+        if (x2 < 2.0) {
+          x1 *= imageWidth;
+          x2 *= imageWidth;
+          y1 *= imageHeight;
+          y2 *= imageHeight;
+        }
+        Rect currentRect = Rect.fromLTRB(x1, y1, x2, y2);
+
+        // Tìm vật thể cũ đang được track phù hợp nhất (cùng tag, IoU lớn nhất)
+        TrackedObject? bestMatch;
+        double bestIoU = 0.0;
+
+        for (var tracked in _trackedObjects.values) {
+          if (tracked.tag == tag) {
+            double iou = calculateIoU(currentRect, tracked.lastBox);
+            if (iou > bestIoU) {
+              bestIoU = iou;
+              bestMatch = tracked;
+            }
+          }
+        }
+
+        // Nếu IoU đủ lớn (> 0.15) -> Coi như là một vật thể cũ, cập nhật thông tin
+        if (bestMatch != null && bestIoU > 0.15) {
+          bestMatch.lastBox = currentRect;
+          bestMatch.lastSeen = DateTime.now();
+        } else {
+          // Ngược lại -> Tạo vật thể mới hoàn toàn (Vật thể lần đầu xuất hiện)
+          String newId = "obj_${_nextTrackId++}_${DateTime.now().millisecondsSinceEpoch}";
+          TrackedObject newTracked = TrackedObject(
+            id: newId,
+            tag: tag,
+            lastBox: currentRect,
+            lastSeen: DateTime.now(),
+            firstSeen: DateTime.now(),
+          );
+          _trackedObjects[newId] = newTracked;
+
+          // Thêm vào Lịch sử quét trên UI (Chỉ thêm 1 lần khi vật thể mới xuất hiện)
+          if (confidence > 0.6) {
+            detectionHistory.insert(0, {'tag': tag, 'timestamp': DateTime.now()});
+            if (detectionHistory.length > 50) detectionHistory.removeLast();
+          }
+
+          // Gửi lên Firebase (Chỉ gửi 1 lần duy nhất cho mỗi vật thể được track để tránh spam trùng lặp)
+          if (user != null && confidence > 0.6) {
+            double lat = _currentPosition?.latitude ?? 0.0;
+            double lng = _currentPosition?.longitude ?? 0.0;
             FirebaseFirestore.instance.collection('detections').add({
               'user_id': user.uid,
-              'detected_object': detection['tag'],     // Tên vật cản
-              'confidence_score': detection['box'][4], // Độ tự tin
-              'latitude': position.latitude,           // Vĩ độ thật
-              'longitude': position.longitude,         // Kinh độ thật
+              'detected_object': tag,
+              'confidence_score': confidence,
+              'latitude': lat,
+              'longitude': lng,
               'timestamp': FieldValue.serverTimestamp(),
+            }).then((_) {
+              newTracked.isLogged = true;
+            }).catchError((e) {
+              print("Lỗi lưu Firebase: $e");
             });
           }
         }
       }
-      if (result.isEmpty) lastSpokenTag = ""; 
+
+      // Xóa các vật thể mất dấu (Nếu sau 1 giây không xuất hiện nữa)
+      _trackedObjects.removeWhere((id, tracked) {
+        final age = DateTime.now().difference(tracked.lastSeen);
+        return age > const Duration(milliseconds: 1000);
+      });
 
       setState(() {
         yoloResults = result;
-        for (var detection in result) {
-           if ((detection['box'][4] ?? 0.0) > 0.6) {
-             detectionHistory.insert(0, {'tag': detection['tag'], 'timestamp': DateTime.now()});
-             if (detectionHistory.length > 50) detectionHistory.removeLast();
-           }
-        }
         isDetecting = false;
       });
 
       if (screenSize != null) {
-        processVoiceSmart(result, screenSize!);
+        processVoiceSmart(screenSize!);
       }
     }
   }
 
-  Future<void> processVoiceSmart(List<Map<String, dynamic>> results, Size screen) async {
-    if (results.isEmpty || isSpeaking) return;
+  Future<void> processVoiceSmart(Size screen) async {
+    if (isSpeaking) return;
 
-    Map<String, dynamic>? priorityObj;
+    final now = DateTime.now();
+    // Lọc các vật thể đang hoạt động (được nhận diện trong vòng 600ms gần đây)
+    final activeTracks = _trackedObjects.values.where((t) => 
+      now.difference(t.lastSeen) < const Duration(milliseconds: 600)
+    ).toList();
+
+    if (activeTracks.isEmpty) return;
+
+    TrackedObject? priorityObj;
     String priorityStatus = "";
 
     double imageWidth = cameraImage!.height.toDouble();
     double imageHeight = cameraImage!.width.toDouble();
     double scaleY = screen.height / imageHeight;
 
-    for (var result in results) {
-      dynamic box = result["box"];
-      double y1 = box[1]; double y2 = box[3];
-      if (box[2] < 2.0) { y1 *= imageHeight; y2 *= imageHeight; }
-      
-      double finalHeight = (y2 - y1) * scaleY;
-      String distText = estimateDistance(finalHeight, screen.height, result['tag']);
+    // Ưu tiên 1: Vật thể "Rất gần" (Nguy hiểm)
+    for (var tracked in activeTracks) {
+      Rect box = tracked.lastBox;
+      double finalHeight = (box.bottom - box.top) * scaleY;
+      String distText = estimateDistance(finalHeight, screen.height, tracked.tag);
 
       if (distText.contains("Rất gần")) {
-        priorityObj = result;
+        priorityObj = tracked;
         priorityStatus = "DANGER";
         
-        // 📳 RUNG CẢNH BÁO (Dùng HapticFeedback có sẵn)
-        if (DateTime.now().difference(lastDangerAlert).inMilliseconds > 1000) {
-          // Rung mạnh 2 cái liên tiếp cho chú ý
+        // 📳 RUNG CẢNH BÁO (Dùng HapticFeedback)
+        if (now.difference(lastDangerAlert).inMilliseconds > 1000) {
           HapticFeedback.heavyImpact();
           Future.delayed(const Duration(milliseconds: 150), () => HapticFeedback.heavyImpact());
-          lastDangerAlert = DateTime.now();
+          lastDangerAlert = now;
         }
         break; 
       }
     }
 
-    if (priorityObj == null && results.isNotEmpty) {
-      priorityObj = results.first;
+    // Ưu tiên 2: Chọn vật thể đầu tiên trong danh sách hoạt động
+    if (priorityObj == null) {
+      priorityObj = activeTracks.first;
       priorityStatus = "NORMAL";
     }
 
     if (priorityObj != null) {
-      String tag = priorityObj['tag'];
-      if (tag == lastSpokenTag) return; 
-
-      dynamic box = priorityObj["box"];
-      double x1 = box[0]; double x2 = box[2];
-      if (x2 < 2.0) { x1 *= imageWidth; x2 *= imageWidth; }
-      double centerX = (x1 + x2) / 2;
+      Rect box = priorityObj.lastBox;
+      double centerX = (box.left + box.right) / 2;
       
       String position = "phía trước";
       if (centerX < imageWidth * 0.35) position = "bên trái";
       else if (centerX > imageWidth * 0.65) position = "bên phải";
 
-      String vnName = dictionary[tag] ?? tag;
-      String textToSay = "";
+      // Kiểm tra xem có nên phát âm thanh cảnh báo không
+      bool shouldSpeak = false;
 
-      if (priorityStatus == "DANGER") {
-        textToSay = "Cẩn thận! $vnName $position, rất gần!";
-      } else {
-        textToSay = "Thấy $vnName $position";
+      if (!priorityObj.isSpoken) {
+        // Lần đầu tiên phát hiện
+        shouldSpeak = true;
+      } else if (priorityObj.lastPosition != position) {
+        // Vị trí thay đổi (ví dụ di chuyển từ trái sang phía trước)
+        shouldSpeak = true;
+      } else if (priorityStatus == "DANGER" && 
+                 priorityObj.lastSpokenTime != null &&
+                 now.difference(priorityObj.lastSpokenTime!).inSeconds >= 3) {
+        // Nếu là nguy hiểm, lặp lại sau mỗi 3 giây
+        shouldSpeak = true;
+      } else if (priorityObj.lastSpokenTime != null &&
+                 now.difference(priorityObj.lastSpokenTime!).inSeconds >= 8) {
+        // Nhắc nhở định kỳ mỗi 8 giây nếu vật thể vẫn ở đó
+        shouldSpeak = true;
       }
 
-      lastSpokenTag = tag; 
-      await _speak(textToSay);
+      if (shouldSpeak) {
+        String tag = priorityObj.tag;
+        String vnName = dictionary[tag] ?? tag;
+        String textToSay = "";
+
+        if (priorityStatus == "DANGER") {
+          textToSay = "Cẩn thận! $vnName $position, rất gần!";
+        } else {
+          textToSay = "Thấy $vnName $position";
+        }
+
+        // Cập nhật trạng thái TRƯỚC KHI gọi speak để tránh frame tiếp theo gọi trùng lặp khi đang speak
+        priorityObj.isSpoken = true;
+        priorityObj.lastPosition = position;
+        priorityObj.lastSpokenTime = now;
+        lastSpokenTag = tag; 
+
+        await _speak(textToSay);
+      }
     }
   }
 
@@ -723,6 +850,7 @@ class _YoloScreenState extends State<YoloScreen> {
       isPaused = !isPaused;
       if (!isPaused) {
         yoloResults.clear();
+        _trackedObjects.clear();
         lastSpokenTag = "";
       }
     });
@@ -872,7 +1000,7 @@ class _YoloScreenState extends State<YoloScreen> {
   }
 
   List<Widget> displayBoxesAroundRecognizedObjects(Size screen) {
-    if (yoloResults.isEmpty || cameraImage == null) return [];
+    if (_trackedObjects.isEmpty || cameraImage == null) return [];
 
     double imageWidth = cameraImage!.height.toDouble(); 
     double imageHeight = cameraImage!.width.toDouble(); 
@@ -882,13 +1010,19 @@ class _YoloScreenState extends State<YoloScreen> {
     double offsetX = (screen.width - imageWidth * scale) / 2;
     double offsetY = (screen.height - imageHeight * scale) / 2;
 
-    return yoloResults.map((result) {
-      dynamic box = result["box"];
-      double x1 = box[0]; double y1 = box[1];
-      double x2 = box[2]; double y2 = box[3];
-      String tag = result['tag'];
+    final now = DateTime.now();
+    // Chỉ vẽ các vật thể xuất hiện cực kỳ gần đây (dưới 600ms) để tránh bị trễ hình
+    final activeTracks = _trackedObjects.values.where((t) => 
+      now.difference(t.lastSeen) < const Duration(milliseconds: 600)
+    ).toList();
 
-      if (x2 < 2.0) { x1 *= imageWidth; x2 *= imageWidth; y1 *= imageHeight; y2 *= imageHeight; }
+    return activeTracks.map((tracked) {
+      Rect box = tracked.lastBox;
+      double x1 = box.left;
+      double y1 = box.top;
+      double x2 = box.right;
+      double y2 = box.bottom;
+      String tag = tracked.tag;
 
       double finalLeft = x1 * scale + offsetX;
       double finalTop = y1 * scale + offsetY;
@@ -932,6 +1066,18 @@ class _YoloScreenState extends State<YoloScreen> {
       if (permission == LocationPermission.denied) return; // Nếu từ chối thì thôi
     }
 
+    // Lấy vị trí ban đầu lập tức để tracker sử dụng luôn
+    try {
+      Position? initPos = await Geolocator.getLastKnownPosition();
+      initPos ??= await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.low,
+        timeLimit: const Duration(seconds: 2),
+      );
+      _currentPosition = initPos;
+    } catch (e) {
+      print("Không lấy được vị trí GPS ban đầu: $e");
+    }
+
     // 2. Lấy ID người dùng hiện tại
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
@@ -943,6 +1089,8 @@ class _YoloScreenState extends State<YoloScreen> {
         distanceFilter: 10, // Di chuyển 10m mới gửi tin 1 lần (tiết kiệm pin)
       ),
     ).listen((Position position) {
+      _currentPosition = position; // Cập nhật vị trí hiện tại cho tracker
+      
       // 4. Gửi tọa độ lên Firebase
       FirebaseFirestore.instance.collection('users').doc(user.uid).update({
         'location': {
